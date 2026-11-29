@@ -20,8 +20,6 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::MultiAgentVersion;
 
-pub(crate) const MAX_SPAWN_AGENT_MODEL_OVERRIDES: usize = 5;
-
 pub(crate) fn model_supports_multi_agent_backend(
     model: &ModelPreset,
     multi_agent_version: MultiAgentVersion,
@@ -360,7 +358,6 @@ fn find_spawn_agent_model_name(
                 .iter()
                 .filter(|model| model.show_in_picker)
                 .filter(|model| model_supports_multi_agent_backend(model, multi_agent_version))
-                .take(MAX_SPAWN_AGENT_MODEL_OVERRIDES)
                 .map(|model| model.model.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -390,4 +387,55 @@ fn validate_spawn_agent_reasoning_effort(
     Err(format!(
         "Reasoning effort `{requested_reasoning_effort}` is not supported for model `{model}`. Supported reasoning efforts: {supported}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn spawn_agent_model_lookup_and_suggestions_include_late_models() {
+        let mut models = (0..9)
+            .map(|index| {
+                let mut model = crate::test_support::all_model_presets()[0].clone();
+                model.model = format!("catalog-model-{index}");
+                model.show_in_picker = true;
+                model.multi_agent_version = None;
+                model
+            })
+            .collect::<Vec<_>>();
+        models[0].show_in_picker = false;
+        models[1].multi_agent_version = Some(MultiAgentVersion::Disabled);
+        models[2].multi_agent_version = Some(MultiAgentVersion::V1);
+        for version in [MultiAgentVersion::V1, MultiAgentVersion::V2] {
+            assert_eq!(
+                find_spawn_agent_model_name(&models, "catalog-model-8", version),
+                Ok("catalog-model-8".to_string()),
+            );
+            // Explicit lookup continues to accept hidden models, as before.
+            assert_eq!(
+                find_spawn_agent_model_name(&models, "catalog-model-0", version),
+                Ok("catalog-model-0".to_string()),
+            );
+            let error = find_spawn_agent_model_name(&models, "unknown", version).unwrap_err();
+            let expected = models[2..]
+                .iter()
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let expected = if version == MultiAgentVersion::V1 {
+                format!("catalog-model-1, {expected}")
+            } else {
+                expected
+            };
+            assert_eq!(
+                error,
+                format!("Unknown model `unknown` for spawn_agent. Available models: {expected}"),
+            );
+        }
+        assert!(
+            find_spawn_agent_model_name(&models, "catalog-model-1", MultiAgentVersion::V2).is_err()
+        );
+    }
 }

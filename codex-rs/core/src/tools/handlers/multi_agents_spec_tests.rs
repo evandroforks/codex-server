@@ -415,3 +415,31 @@ fn list_agents_tool_status_schema_includes_interrupted() {
         ])
     );
 }
+
+#[test]
+fn spawn_agent_models_description_lists_every_eligible_model() {
+    let mut models = (0..9)
+        .map(|index| {
+            let mut model = crate::test_support::all_model_presets()[0].clone();
+            model.model = format!("catalog-model-{index}");
+            model.description = "Long model description. ".repeat(500);
+            model.show_in_picker = true;
+            model.multi_agent_version = None;
+            model
+        })
+        .collect::<Vec<_>>();
+    models[0].show_in_picker = false;
+    models[1].multi_agent_version = Some(MultiAgentVersion::Disabled);
+    models[2].multi_agent_version = Some(MultiAgentVersion::V1);
+    for version in [MultiAgentVersion::V1, MultiAgentVersion::V2] {
+        let description = spawn_agent_models_description(&models, version);
+        assert!(!description.contains("`catalog-model-0`"));
+        assert_eq!(
+            description.contains("`catalog-model-1`"),
+            version == MultiAgentVersion::V1,
+        );
+        for model in &models[2..] {
+            assert!(description.contains(&format!("- `{}`:", model.model)));
+        }
+    }
+}
