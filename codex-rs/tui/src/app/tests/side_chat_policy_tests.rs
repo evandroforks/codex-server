@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::app::session_lifecycle::ThreadAttachPresentation;
+use crate::app_server_session::SideChatStorage;
 use crate::sidebar_chooser::side_chat_label;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::ClientRequest;
@@ -54,6 +55,15 @@ pub(super) async fn ask(
 
 #[tokio::test]
 async fn temporary_side_chat_sends_policy_on_its_first_request() -> Result<()> {
+    side_chat_sends_policy_on_its_first_request(SideChatStorage::Temporary).await
+}
+
+#[tokio::test]
+async fn attached_side_chat_sends_policy_on_its_first_request() -> Result<()> {
+    side_chat_sends_policy_on_its_first_request(SideChatStorage::Attached).await
+}
+
+async fn side_chat_sends_policy_on_its_first_request(storage: SideChatStorage) -> Result<()> {
     let mut app = make_test_app().await;
     let model = responses::start_mock_server().await;
     app_test_support::MockResponsesConfig::new(&model.uri()).write(&app.config.codex_home)?;
@@ -79,15 +89,16 @@ async fn temporary_side_chat_sends_policy_on_its_first_request() -> Result<()> {
             app.side_fork_config(),
             parent,
             /*profile*/ None,
-            crate::app_server_session::SideChatStorage::Temporary,
+            storage,
         )
         .await?;
+    assert_eq!(fork.storage, storage);
     fork.boundary.expect("side-chat context injection");
     let child = ask(
         &mut server,
         &model,
         fork.thread.session.thread_id,
-        "Side question",
+        "Review this change with a sub-agent.",
     )
     .await?;
     let policy = child
@@ -96,13 +107,56 @@ async fn temporary_side_chat_sends_policy_on_its_first_request() -> Result<()> {
         .find(|text| text.contains("<side_conversation>"))
         .expect("first child request must contain the side-chat developer policy");
     assert!(policy.contains("Scheduled updates"));
-    assert!(policy.contains("main conversation without calling create_worktree"));
-    assert!(
-        child
-            .message_input_texts("user")
-            .iter()
-            .any(|text| text.starts_with("Side conversation boundary."))
+    assert_eq!(
+        policy.contains("main conversation without calling create_worktree"),
+        storage == SideChatStorage::Temporary,
     );
+    let boundary = child
+        .message_input_texts("user")
+        .into_iter()
+        .find(|text| text.starts_with("Side conversation boundary."))
+        .expect("first child request must contain the side-chat history boundary");
+    assert!(
+        boundary.contains("If there is no user request after this boundary yet, wait for one.")
+    );
+    for text in [&policy, &boundary] {
+        assert!(text.contains(
+            "You may spawn or interact with sub-agents only when the user explicitly requests it in this side conversation."
+        ));
+        assert!(text.contains(
+            "Do not interact with sub-agents from the parent thread solely because they appear in inherited history."
+        ));
+        assert!(text.contains(
+            "This requirement also applies when proactive multi-agent delegation is active."
+        ));
+        assert!(!text.contains("Sub-agents are off-limits"));
+        assert!(text.contains("Do not continue, execute, or complete"));
+    }
+    let input = child.input();
+    let message_index = |role: &str, needle: &str| {
+        input
+            .iter()
+            .position(|item| {
+                item["role"] == role
+                    && item["content"]
+                        .as_array()
+                        .expect("message content array")
+                        .iter()
+                        .any(|part| {
+                            part["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(needle))
+                        })
+            })
+            .expect("expected model input message")
+    };
+    let parent_index = message_index("user", "Parent question");
+    let policy_index = message_index("developer", "<side_conversation>");
+    let boundary_index = message_index("user", "Side conversation boundary.");
+    let side_index = message_index("user", "Review this change with a sub-agent.");
+    assert!(parent_index < policy_index);
+    assert!(policy_index < boundary_index);
+    assert!(boundary_index < side_index);
     server.shutdown().await?;
     Ok(())
 }

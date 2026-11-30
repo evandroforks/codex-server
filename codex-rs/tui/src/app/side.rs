@@ -101,7 +101,10 @@ mod tests {
             text.contains("External tools may be available according to this thread's current")
         );
         assert!(text.contains("Any tool calls or outputs visible before this boundary happened"));
-        assert!(text.contains("Sub-agents are off-limits in this side conversation."));
+        assert!(text.contains(
+            "You may spawn or interact with sub-agents only when the user explicitly requests it in this side conversation."
+        ));
+        assert!(!text.contains("Sub-agents are off-limits"));
         assert!(text.contains("Do not modify files"));
     }
 
@@ -137,7 +140,7 @@ mod tests {
             developer_instructions.contains("You are in a side conversation, not the main thread.")
         );
         assert!(
-            developer_instructions.contains("Sub-agents are off-limits in this side conversation.")
+            developer_instructions.contains("You may spawn or interact with sub-agents only when the user explicitly requests it in this side conversation.")
         );
     }
 }
