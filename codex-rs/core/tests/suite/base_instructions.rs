@@ -8,6 +8,7 @@ use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_models_manager::model_info::model_info_from_slug;
+use codex_protocol::models::BASE_INSTRUCTIONS_DEFAULT;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::ModelsResponse;
@@ -113,6 +114,49 @@ fn assert_request_base(request: &Request, base: &str) {
     );
 }
 
+#[test_case(true; "incremental tools")]
+#[test_case(false; "ordinary window")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_catalog_refresh_keeps_minimal_request_base(incremental_tools: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = MockServer::start().await;
+    responses::mount_models_once_with_etag(
+        &server,
+        ModelsResponse {
+            models: vec![managed_model(MODEL, ORIGINAL)],
+        },
+        "\"v1\"",
+    )
+    .await;
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_model(MODEL)
+        .with_config(move |config| {
+            config.model_catalog = None;
+            config
+                .features
+                .set_enabled(Feature::IncrementalTools, incremental_tools)
+                .expect("set incremental tools");
+            if !incremental_tools {
+                config
+                    .features
+                    .enable(Feature::IncrementalToolsLegacy)
+                    .expect("enable ordinary Responses window");
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let first = send_turn(&test, &server, "first default turn").await?;
+    assert_request_base(&first, BASE_INSTRUCTIONS_DEFAULT);
+    refresh_catalog(&test, &server, MODEL, UPDATED).await;
+    let refreshed = send_turn(&test, &server, "continue with default catalog").await?;
+    assert_request_base(&refreshed, BASE_INSTRUCTIONS_DEFAULT);
+    assert!(model_updates(&refreshed).is_empty());
+    assert!(!refreshed.body_contains_text(ORIGINAL));
+    assert!(!refreshed.body_contains_text(UPDATED));
+    Ok(())
+}
+
 #[test_case(true, None; "managed incremental instructions")]
 #[test_case(false, None; "flag disabled")]
 #[test_case(true, Some("user-supplied instructions"); "custom instructions")]
@@ -127,10 +171,12 @@ async fn catalog_and_model_changes_preserve_the_window_base(
     let server = MockServer::start().await;
     let models = vec![managed_model(MODEL, ORIGINAL)];
     responses::mount_models_once_with_etag(&server, ModelsResponse { models }, "\"v1\"").await;
+    let catalog_url = format!("{}/v1/models", server.uri());
     let test = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_model(MODEL)
         .with_config(move |config| {
+            config.model_provider.model_catalog_url = Some(catalog_url.into());
             config.base_instructions = custom_instructions.map(str::to_string);
             if incremental_tools {
                 config

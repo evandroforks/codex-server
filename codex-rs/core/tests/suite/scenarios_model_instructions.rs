@@ -52,11 +52,13 @@ async fn originator_catalogs_control_turn_instructions_and_tools() -> Result<()>
             .collect(),
     )
     .await;
+    let catalog_url = format!("{}/v1/models", server.uri());
     let mut test = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(|config| {
             configure_scenario_catalog(config);
             config.model_catalog = None;
+            config.model_provider.model_catalog_url = Some(catalog_url.into());
             config
                 .model_provider
                 .http_headers
@@ -163,10 +165,12 @@ async fn catalog_refresh_replaces_instructions_and_compaction_installs_latest_ba
             .collect(),
     )
     .await;
+    let catalog_url = format!("{}/v1/models", server.uri());
     let test = test_codex()
         .with_model(&model.slug)
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(|config| {
+            config.model_provider.model_catalog_url = Some(catalog_url.into());
             config.workspace_roots = vec![config.cwd.clone()];
             config
                 .features

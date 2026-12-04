@@ -117,6 +117,14 @@ async fn static_catalog_records_its_supplied_origin() {
             },
             origin,
         );
+        let mut expected = model.clone();
+        if origin != ModelOrigin::ExplicitConfig {
+            expected
+                .model_messages
+                .as_mut()
+                .unwrap()
+                .instructions_template = Some(model_info::BASE_INSTRUCTIONS.to_string());
+        }
         assert_eq!(
             manager
                 .get_model_info(
@@ -127,7 +135,7 @@ async fn static_catalog_records_its_supplied_origin() {
             CatalogModel {
                 model: ModelInfo {
                     slug: "namespace/reviewer-variant".to_string(),
-                    ..model.clone()
+                    ..expected
                 }
                 .into(),
                 origin

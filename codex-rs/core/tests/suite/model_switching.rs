@@ -239,7 +239,14 @@ async fn first_turn_after_empty_prefix_fork_preserves_inherited_base_instruction
 
     let initial_model = "gpt-5.6-terra";
     let mut builder = test_codex()
-        .with_model_info_override(initial_model, configure_model_switching_fixture)
+        .with_model_info_override(initial_model, |model| {
+            configure_model_switching_fixture(model);
+            model
+                .model_messages
+                .get_or_insert_default()
+                .instructions_template =
+                Some("Initial model-specific fixture instructions.".into());
+        })
         .with_config(move |config| {
             config.base_instructions = custom_base_instructions.map(str::to_string);
         });
