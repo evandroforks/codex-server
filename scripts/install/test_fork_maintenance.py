@@ -16,7 +16,7 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT_NAMES = ("update-codex.sh", "clean-codex-builds.sh")
+SCRIPT_NAMES = ("update-codex.sh", "clean-codex-builds.sh", "validate-codex.sh")
 CODEX = b'''#!/usr/bin/env python3
 import json, os, pathlib, stat, sys
 if sys.argv[1:] == ["--version"]:
@@ -84,6 +84,8 @@ elif command[0] == "-c":
     if os.environ.get("CHANGE_CHECKOUT"):
         (mounts["/workspace"] / "codex-rs/Cargo.toml").write_text("changed during build")
     subprocess.run(["bash", *command], cwd=directory, check=True)
+elif command[0] in ("test", "fmt"):
+    sys.exit(int(os.environ.get("VALIDATION_EXIT", "0")))
 else:
     raise RuntimeError(command)
 '''
@@ -177,24 +179,28 @@ class ForkMaintenanceTest(unittest.TestCase):
             os.utime(path, ns=(age, age))
         return package, archive, checksum
 
-    def prepare_build(self):
-        (self.root / "codex-rs").mkdir(exist_ok=True)
-        (self.root / "codex-rs/Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
-        (self.root / ".gitignore").write_text("codex-rs/target/\n")
+    def prepare_docker(self):
+        shutil.copyfile(REPO / "scripts/dev-docker.sh", self.root / "scripts/dev-docker.sh")
         for name in ("dev.Dockerfile", "dev.Dockerfile.dockerignore"):
             shutil.copyfile(REPO / name, self.root / name)
-        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True, capture_output=True)
-        for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.invalid"),
-                           ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")):
-            subprocess.run(["git", "-C", str(self.root), "config", key, value], check=True)
-        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
-        subprocess.run(["git", "-C", str(self.root), "commit", "--quiet", "-m", "Fixture"], check=True)
         fake_bin = self.base / "fake-bin"
         fake_bin.mkdir()
         docker = fake_bin / "docker"
         docker.write_text(DOCKER)
         docker.chmod(0o755)
         self.environment["PATH"] = str(fake_bin) + os.pathsep + os.environ["PATH"]
+
+    def prepare_build(self):
+        self.prepare_docker()
+        (self.root / "codex-rs").mkdir(exist_ok=True)
+        (self.root / "codex-rs/Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n')
+        (self.root / ".gitignore").write_text("codex-rs/target/\n")
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True, capture_output=True)
+        for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.invalid"),
+                           ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")):
+            subprocess.run(["git", "-C", str(self.root), "config", key, value], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "--quiet", "-m", "Fixture"], check=True)
         return subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "--short=12", "HEAD"], text=True).strip()
 
     def events(self, path):
@@ -232,6 +238,8 @@ class ForkMaintenanceTest(unittest.TestCase):
             self.assertNotEqual(self.run_script("clean-codex-builds.sh", *args).returncode, 0)
         for args in (("--install",), ("--build", "unexpected"), ("--build", "--install", "file")):
             self.assertNotEqual(self.run_script("update-codex.sh", *args).returncode, 0)
+        for args in ((), ("--write",), ("--help", "unexpected")):
+            self.assertNotEqual(self.run_script("validate-codex.sh", *args).returncode, 0)
         self.assertEqual(self.snapshot(), before)
 
     def test_install_is_standalone_preserves_home_and_strips_special_bits(self):
@@ -440,6 +448,43 @@ class ForkMaintenanceTest(unittest.TestCase):
         self.assertNotEqual(again.returncode, 0)
         self.assertIn("Output already exists", again.stderr)
         self.assertEqual(self.snapshot(), before)
+
+    def test_validation_forwards_arguments_and_controls_source_mount(self):
+        self.prepare_docker()
+        cases = (
+            ((), "just", ("test", "--locked", "-E", "test(=test name)"), ",readonly", 0),
+            (("--write",), "cargo", ("fmt", "--", "--config", "imports_granularity=Item"), "", 37),
+        )
+        for options, tool, args, source_mode, exit_code in cases:
+            with self.subTest(tool=tool):
+                result = self.run_script("validate-codex.sh", *options, tool, *args,
+                                         VALIDATION_EXIT=str(exit_code))
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                build, run = self.events(self.docker_events)
+                self.docker_events.unlink()
+                self.assertEqual(build, ["build", "-f", str(self.root / "dev.Dockerfile"),
+                                         "-t", "codex-server-dev:local", "--build-arg",
+                                         f"USER_UID={os.getuid()}", "--build-arg",
+                                         f"USER_GID={os.getgid()}", str(self.root)])
+                self.assertEqual(run, ["run", "--rm", "--init",
+                                       "--mount", f"type=bind,src={self.root},dst=/workspace{source_mode}",
+                                       "--mount", f"type=bind,src={self.build.parent},dst=/workspace/codex-rs/target",
+                                       "--mount", f"type=bind,src={self.build.parent / 'dev-cargo'},dst=/opt/cargo",
+                                       "--mount", f"type=bind,src={self.build},dst=/opt/target",
+                                       "-e", "CARGO_PROFILE_DEV_DEBUG=0", "-e", "CARGO_PROFILE_TEST_DEBUG=0",
+                                       "--entrypoint", tool, "codex-server-dev:local", *args])
+
+    def test_validation_rejects_symlinked_cache_before_calling_docker(self):
+        self.prepare_docker()
+        self.build.parent.mkdir(parents=True)
+        self.build.symlink_to(self.root, target_is_directory=True)
+
+        result = self.run_script("validate-codex.sh", "cargo", "fmt", "--check")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"Symlinked build path: {self.build}", result.stderr)
+        self.assertFalse(self.docker_events.exists())
+        self.assertFalse((self.build.parent / "dev-cargo").exists())
 
     def test_failed_build_never_publishes_and_same_revision_can_be_retried(self):
         revision = self.prepare_build()

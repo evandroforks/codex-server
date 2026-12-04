@@ -164,7 +164,7 @@ PY
 
 function build_package() {
     local root target_dir build_dir head revision metadata target version archive_name package_dir container_stage build_lock changes current_head
-    local -a mounts fields
+    local -a fields
     root="$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/.." && pwd -P)"
     [[ -f "${root}/dev.Dockerfile" && -f "${root}/dev.Dockerfile.dockerignore" ]] || {
         printf 'Error: Run --build from a checkout containing dev.Dockerfile and its ignore file.\n' >&2
@@ -179,21 +179,14 @@ function build_package() {
     revision="$(git -C "${root}" rev-parse --short=12 "${head}")"
     target_dir="${root}/codex-rs/target"
     build_dir="${target_dir}/dev-build"
-    for package_dir in "${root}/codex-rs" "${target_dir}" "${build_dir}" "${target_dir}/dev-cargo"; do
-        [[ ! -L "${package_dir}" ]] || { printf 'Error: Symlinked build path: %s\n' "${package_dir}" >&2; return 1; }
-    done
+    source "${root}/scripts/dev-docker.sh"
+    check_dev_docker_paths "${root}"
     mkdir -p -- "${target_dir}"
     exec {build_lock}<"${target_dir}"
     flock --nonblock "${build_lock}" || { printf 'Error: Another build or cleanup holds the build lock.\n' >&2; return 1; }
-    mkdir -p -- "${build_dir}" "${target_dir}/dev-cargo"
-    docker build -f "${root}/dev.Dockerfile" -t codex-server-dev:local \
-        --build-arg "USER_UID=$(id -u)" --build-arg "USER_GID=$(id -g)" "${root}"
-    mounts=(--mount "type=bind,src=${root},dst=/workspace,readonly"
-        --mount "type=bind,src=${target_dir},dst=/workspace/codex-rs/target"
-        --mount "type=bind,src=${target_dir}/dev-cargo,dst=/opt/cargo"
-        --mount "type=bind,src=${build_dir},dst=/opt/target"
-        -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CODEX_REPO_ROOT=/workspace)
-    metadata="$(docker run --rm --init -i "${mounts[@]}" --entrypoint python3 codex-server-dev:local - "${revision}" <<'PY'
+    prepare_dev_docker "${root}" readonly
+    DEV_DOCKER_RUN+=(-e CODEX_REPO_ROOT=/workspace)
+    metadata="$("${DEV_DOCKER_RUN[@]}" -i --entrypoint python3 "${DEV_DOCKER_IMAGE}" - "${revision}" <<'PY'
 import subprocess
 import sys
 import tomllib
@@ -223,10 +216,10 @@ PY
     fi
     STAGING="$(mktemp -d "${build_dir}/.codex-package.XXXXXX")"
     container_stage="/opt/target/${STAGING##*/}"
-    docker run --rm --init "${mounts[@]}" codex-server-dev:local \
+    "${DEV_DOCKER_RUN[@]}" "${DEV_DOCKER_IMAGE}" \
         build --locked --release --target "${target}" \
         --bin codex --bin codex-code-mode-host --bin codex-exec-server --bin bwrap
-    docker run --rm --init "${mounts[@]}" --entrypoint python3 codex-server-dev:local \
+    "${DEV_DOCKER_RUN[@]}" --entrypoint python3 "${DEV_DOCKER_IMAGE}" \
         /workspace/scripts/build_codex_package.py --target "${target}" --cargo-profile release --strip all \
         --package-version "${version}" \
         --entrypoint-bin "/opt/target/${target}/release/codex" \
@@ -234,8 +227,8 @@ PY
         --exec-server-bin "/opt/target/${target}/release/codex-exec-server" \
         --bwrap-bin "/opt/target/${target}/release/bwrap" \
         --package-dir "${container_stage}/package" --archive-output "${container_stage}/${archive_name}"
-    docker run --rm --init "${mounts[@]}" --workdir "${container_stage}" \
-        --entrypoint bash codex-server-dev:local -c '
+    "${DEV_DOCKER_RUN[@]}" --workdir "${container_stage}" \
+        --entrypoint bash "${DEV_DOCKER_IMAGE}" -c '
 set -euo pipefail
 sha256sum "$1" > "$1.sha256"
 sha256sum --check "$1.sha256"
