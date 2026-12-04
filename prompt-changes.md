@@ -105,3 +105,165 @@ Algumas distinções evitam conclusões erradas sobre esse inventário:
 - **“Embutido” não significa imutável.** Há substituição por catálogo remoto/cache, catálogo personalizado, `base_instructions`, `model_instructions_file`, `developer_instructions` e configurações de inclusão. A precedência local está em [config/mod.rs:4312](/myfiles/codex-server/codex-rs/core/src/config/mod.rs:4312); a seleção entre configuração, histórico salvo e prompt do modelo está em [session/mod.rs:937](/myfiles/codex-server/codex-rs/core/src/session/mod.rs:937).
 
 A investigação foi somente de leitura; nenhum arquivo foi alterado.
+
+## Classificação funcional das instruções
+
+Análise registrada em 2026-12-04. A frase anterior descreve a investigação original; esta seção
+acrescenta a classificação e a comparação com as skills, sem implementar mudanças no servidor.
+As recomendações abaixo são avaliações, não decisões aprovadas de remoção ou alteração.
+
+Há uma mistura de instruções técnicas, políticas de segurança e preferências de comportamento.
+Uma parte considerável molda como o Codex trabalha, sem ser requisito técnico para transportar
+uma requisição ou executar uma ferramenta.
+
+| Categoria | Exemplos encontrados | Avaliação |
+| --- | --- | --- |
+| Contrato técnico das ferramentas | Argumentos, schemas, gramática do patch, chamadas de `exec`/`wait`, identificação de sessões e formatos de saída. | Manter as informações necessárias para o modelo usar a interface corretamente. |
+| Estado da execução | Ferramentas disponíveis ou removidas, permissões atuais, ambientes iniciando, comandos interrompidos parcialmente e troca de modelo. | Manter. Evita decisões baseadas em estado desatualizado. |
+| Prompts de funções específicas | Compactação, revisão, recapitulação, memória e voz. | Manter somente no fluxo correspondente. Objetivo e contrato de saída são funcionais; a redação pode ser simplificada. |
+| Segurança e autorização | Não contornar bloqueios, avaliar exfiltração, limitar uma aprovação à ação autorizada e tratar evidências externas como dados. | Políticas legítimas. Não são necessárias para transmitir a requisição, mas protegem operações; não devem ser descartadas como mero excesso. |
+| Método de trabalho | Executar imediatamente, evitar confirmações, criar worktrees, continuar acompanhamentos e decidir quando perguntar ou testar. | Personalização de comportamento. Deve ser configurável e compatível com o processo escolhido pelo usuário. |
+| Estilo e personalidade | Tom, palavras proibidas, títulos, desculpas, frequência de comentários, preferências visuais e design frontend. | Dispensável para o funcionamento técnico. É uma escolha de produto. |
+| Marca e preferências presumidas | Atribuição Codex em commits/PRs e afirmação de que o usuário fica frustrado com confirmações. | Candidato à remoção do padrão geral ou a configuração explicitamente optativa. Não descreve necessariamente o usuário. |
+| Valores fixos e dependências de outro ambiente | Prazo literal de 2027, chamada obrigatória a `update_up_next` e nomes de ferramentas que podem estar indisponíveis. | Candidato à correção. A orientação deve corresponder às capacidades e ao estado reais. |
+
+O protocolo depende da estrutura das mensagens e das ferramentas, não dessas formulações
+específicas em linguagem natural. Isso não significa que toda orientação textual seja inútil:
+remover informações sobre o uso correto de uma ferramenta pode prejudicar sua utilização.
+A distinção é entre explicar a interface e escolher o processo de trabalho pelo usuário.
+Permissões efetivas também precisam ser aplicadas pelo runtime; a explicação no prompt não
+substitui o mecanismo que permite ou bloqueia uma operação.
+
+O [prompt base do catálogo][classificacao-prompt-base] e o
+[modo persistente do catálogo][classificacao-persistencia] concentram a mistura de interface,
+autorização, autonomia, estilo e preferências presumidas. O segundo contém o prazo literal
+`2027-12-31 23:59:59 UTC` e a ordem de chamar `update_up_next` antes de dormir. A presença desses
+textos no catálogo não prova que o modo ou a ferramenta estejam ativos em toda conversa.
+
+## Conflitos com as skills e instruções do usuário
+
+A comparação usa as versões locais das skills consultadas em 2026-12-04. Elas são externas a
+este repositório. Os identificadores de pacote e as citações abaixo registram as fontes dessa
+análise; não presumem que uma instalação futura ou outra máquina contenha o mesmo texto.
+As regras sobre perguntas no `final`, opções numeradas, turnos com `?`, silêncio e delegação
+vêm principalmente das instruções globais fornecidas pelo usuário, às quais a skill
+`plan-implementation` remete. Não são todas regras de uma skill isolada.
+
+É necessário distinguir contradição literal de tensão entre padrões. Algumas orientações
+embutidas admitem preferências explícitas do usuário; nesse caso, o modelo pode conciliá-las.
+O risco é interpretar uma restrição explícita como detalhe opcional ou autorização implícita.
+
+| Tema | Instrução embutida | Regra do usuário ou da skill | Natureza e efeito |
+| --- | --- | --- | --- |
+| Atribuição em commits | A extensão manda acrescentar `Co-authored-by: Codex` quando a política estiver habilitada. | `git-delivery` proíbe trailers de atribuição de IA. | Conflito literal e direto quando a extensão injeta a política habilitada. Não implica que ela esteja habilitada nesta conversa. |
+| Aprovação antes de implementar | O prompt base prefere executar e diz que tarefas reversíveis e correções não precisam de confirmação adicional. | `plan-implementation` exige apresentar a proposta e aguardar aprovação, inclusive sem plano formal. | Conflito de processo entre o padrão autônomo e o ponto de parada explícito do usuário. As cláusulas que preservam preferências do usuário permitem conciliação, mas não autorizam ignorar a aprovação escolhida. |
+| Worktrees | O prompt base cita criação autônoma de worktrees/checkouts como forma de avançar. | `git-delivery` exige pedido do usuário para criar outro worktree. | Conflito de autorização se a sugestão genérica for tratada como permissão. Ser reversível não satisfaz a regra específica. |
+| Apresentação das perguntas | O prompt base orienta perguntas assíncronas; o template Default proíbe múltipla escolha como mensagem textual. | As instruções globais exigem perguntas no `final`, com opções numeradas, sem widgets nem ferramentas assíncronas. | Conflito literal em determinadas variantes ativas. O trecho sobre múltipla escolha textual não está presente em todas as versões do catálogo. |
+| Esperar resposta | Para esclarecimento opcional, o prompt base permite aguardar algum tempo e depois seguir com uma suposição. | Uma escolha pendente do usuário não pode ser resolvida por silêncio ou timeout. | Conflito quando uma decisão reservada ao usuário é reclassificada como esclarecimento opcional. Não há autorização pelo simples transcurso do tempo. |
+| Delegação | O modo proativo e a descrição do `explorer` incentivam delegar. | As instruções globais reservam exploração e implementação delegadas a autorização explícita, com exceção delimitada para espera. | Conflito condicional: depende do modo e da autorização existente. A descrição de um papel não autoriza criá-lo. |
+| Dependências | A autonomia ampla incentiva resolver detalhes rotineiros. | `dependency-decisions` exige escolha antes de alterar dependências quando há alternativas materiais. | Tensão de interpretação: uma escolha material de dependência não pode ser convertida em detalhe rotineiro para evitar consulta. |
+| Continuar após entregar | O modo persistente incentiva acompanhamentos além dos entregáveis imediatos. | As instruções globais e as skills limitam trabalho por escopo, autorização e condição de término. | Tensão de escopo. Persistência não autoriza tarefa adicional, nova mutação ou ampliação de acesso. |
+
+### Evidências dos conflitos
+
+- A [política de atribuição][classificacao-atribuicao] exige o trailer e manda ignorar instruções
+  anteriores que o desabilitem. Em `git-delivery/SKILL.md`, seção "Prepare a commit", a regra é
+  literal: "Never add `Co-Authored-By` or another AI attribution trailer."
+- Em `plan-implementation/SKILL.md`, seção "Present the proposal and wait for approval", a regra
+  é "End the turn and wait for explicit user approval before the first implementation step."
+  A mesma seção reconhece uma instrução posterior para implementar uma proposta já apresentada.
+  O [template Default][classificacao-default] prefere executar com suposições razoáveis; o
+  [prompt base][classificacao-prompt-base] amplia essa orientação para tarefas reversíveis.
+- Em `git-delivery/SKILL.md`, seção "Establish scope and authorization", criar outro worktree
+  depende de pedido do usuário. A criação de worktrees aparece como exemplo de avanço autônomo
+  no [prompt base][classificacao-prompt-base].
+- O [template Default][classificacao-default] contém a proibição de múltipla escolha textual.
+  A versão de Default no catálogo do modelo examinado tem outro texto. Para avaliar uma chamada
+  específica, é necessário identificar qual versão foi selecionada.
+- A [seleção do modo multiagente][classificacao-multiagentes] consulta configuração e catálogo.
+  Sem override, o esforço `Ultra` seleciona o modo proativo; os demais selecionam o modo explícito.
+  Isso é seleção de um padrão de comportamento, não evidência de autorização para uma tarefa.
+- Em `dependency-decisions/SKILL.md`, seção "Obtain the decision", o usuário escolhe antes de
+  mudar dependências, salvo escolha anterior ou regra do projeto que elimine uma alternativa
+  material. O critério é a decisão real ainda pendente, não a conveniência de continuar.
+
+### Regras complementares e exceções legítimas
+
+- `test-quality` detalha como comprovar comportamento e exige a validação correspondente ao
+  contrato. Executar a suíte exigida pela skill não é automaticamente testagem redundante.
+  Também não se deve usar a orientação genérica de evitar testes para mudanças de baixo impacto
+  como autorização para omitir uma verificação obrigatória já aplicável.
+- `docker` define o ambiente correto para executar o projeto. A orientação genérica de avançar
+  não torna a execução no host equivalente ao fluxo de containers aprovado pelo repositório.
+- `long-running-followup` autoriza expressamente uma delegação estreita de espera e observação
+  de uma execução existente. Isso cabe na exceção para delegação solicitada por skill; não
+  autoriza delegar investigação, preparação, implementação ou reparo.
+- Pedir aprovação após rejeição real do Guardian é diferente de inventar uma aprovação adicional
+  para operação já autorizada. A análise precisa distinguir bloqueio técnico ou de segurança,
+  regra explícita do usuário e preferência genérica do agente.
+
+### Hierarquia e composição do contexto
+
+O [prompt base entra como `developer`][classificacao-papel-base]. O conteúdo de
+[`AGENTS.md` entra como `user`][classificacao-papel-agents], assim como o
+[corpo de uma skill selecionada][classificacao-papel-skill]. O catálogo de skills e sua orientação
+de uso têm outra classificação: são renderizados como `developer` no mesmo arquivo de fragmentos.
+Uma skill lida por ferramenta também chega pelo resultado dessa ferramenta; não ganha prioridade
+de `developer` apenas por ser uma skill.
+
+O servidor compõe esses textos; os pontos examinados não mostram uma resolução semântica geral
+que elimine contradições antes da chamada. O modelo precisa conciliá-los segundo a hierarquia de
+instruções. Algumas mensagens `developer` delegam decisões às preferências do usuário, permitindo
+conciliação; outras contêm ordens diretas incompatíveis. Repetir uma regra em `AGENTS.md` ou em
+uma skill não garante que ela prevaleça sobre uma mensagem de prioridade superior.
+
+Essa é uma análise estática dos textos e dos pontos de inserção. Não demonstra qual combinação
+chegou a uma requisição específica nem comprova que uma falha observada tenha sido causada por
+um desses conflitos. Para isso, seria necessário examinar o payload efetivo e o comportamento
+daquela execução.
+
+## Recomendações e limites da análise
+
+A recomendação é preservar os contratos técnicos e as proteções de segurança, separar políticas
+configuráveis e reduzir o prompt comportamental padrão. Explicar como usar uma ferramenta pode
+ser responsabilidade do servidor; escolher o fluxo de aprovação, delegação e entrega deve
+respeitar o processo explicitamente selecionado pelo usuário.
+
+Os primeiros pontos a resolver seriam atribuição Git, aprovação prévia, apresentação de perguntas,
+worktrees e delegação. Eles afetam autorização ou resultados concretos do fluxo. Ajustes de
+personalidade e palavras proibidas têm prioridade menor. A redução de texto, por si só, não
+comprova melhoria de qualidade, custo, latência ou obediência às skills.
+
+Nenhuma dessas recomendações foi implementada nesta atualização documental. Não foram alterados
+prompts, políticas, ferramentas, configurações ou código do servidor. Não houve experimento
+comparativo de comportamento do modelo nem medição do efeito de remover instruções.
+
+### Fontes verificadas desta atualização
+
+As referências de código desta seção apontam para a revisão imutável
+`6f2ea960a336165242f9e3419726efcd178814fe`. A revisão e os arquivos citados foram consultados pela
+API do GitHub e seu conteúdo foi comparado byte a byte com os arquivos locais em 2026-12-04.
+Os links locais da pesquisa original foram preservados; os links imutáveis abaixo sustentam
+as novas afirmações sobre código.
+
+As skills não foram publicadas nem modificadas nesta tarefa. Os hashes SHA-256 identificam as
+versões locais consultadas, permitindo detectar mudanças posteriores. Não substituem o conteúdo
+dos pacotes nem afirmam que exista uma revisão remota verificada dessas skills.
+
+| Fonte local da comparação | SHA-256 do `SKILL.md` consultado |
+| --- | --- |
+| `git-delivery/SKILL.md` | `d461d62cac1eb267ccc6e136e3b023bdc02e866b9665952425a21bf2efdd498c` |
+| `plan-implementation/SKILL.md` | `29941d53a0ef8bef626357a20c578d0c02a58001568d19ddf4ffde956bc82eb0` |
+| `dependency-decisions/SKILL.md` | `733658c89abcac19eecd79eb8433d5d85586cc639a3b69598feb9b99f2f4e93e` |
+| `test-quality/SKILL.md` | `0c14d3ac61f819ca6221050af81531cb67611087b96d75c563bb82aa82e0e786` |
+| `docker/SKILL.md` | `a423e84427c1bee100e19e131afce2b63e6010c22a3130d90c98617ea6f5fe4e` |
+| `long-running-followup/SKILL.md` | `00720f4d2c5393055d5bd441033872d99029058640da18ca5305c0f052d8d47e` |
+
+[classificacao-prompt-base]: https://github.com/evandroforks/codex-server/blob/6f2ea960a336165242f9e3419726efcd178814fe/codex-rs/models-manager/models.json#L250
+[classificacao-persistencia]: https://github.com/evandroforks/codex-server/blob/6f2ea960a336165242f9e3419726efcd178814fe/codex-rs/models-manager/models.json#L251
+[classificacao-default]: https://github.com/evandroforks/codex-server/blob/6f2ea960a336165242f9e3419726efcd178814fe/codex-rs/collaboration-mode-templates/templates/default.md#L9-L19
+[classificacao-atribuicao]: https://github.com/evandroforks/codex-server/blob/6f2ea960a336165242f9e3419726efcd178814fe/codex-rs/ext/git-attribution/src/world_state.rs#L18-L25
+[classificacao-multiagentes]: https://github.com/evandroforks/codex-server/blob/6f2ea960a336165242f9e3419726efcd178814fe/codex-rs/core/src/session/multi_agents.rs#L82-L125
+[classificacao-papel-base]: https://github.com/evandroforks/codex-server/blob/6f2ea960a336165242f9e3419726efcd178814fe/codex-rs/core/src/context/base_instructions.rs#L41-L48
+[classificacao-papel-agents]: https://github.com/evandroforks/codex-server/blob/6f2ea960a336165242f9e3419726efcd178814fe/codex-rs/core/src/context/user_instructions.rs#L22-L24
+[classificacao-papel-skill]: https://github.com/evandroforks/codex-server/blob/6f2ea960a336165242f9e3419726efcd178814fe/codex-rs/ext/skills/src/fragments.rs#L43-L98
