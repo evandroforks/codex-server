@@ -43,6 +43,25 @@ Formatting that writes source needs a writable source mount for that invocation.
 Clippy runs with `--entrypoint cargo` and `clippy --locked -p <package> --tests`.
 Report actual test results and any unavailable checks; a build alone does not prove tests passed.
 
+## Building, installing, and cleaning fork packages
+
+- From a clean checkout with Git, Docker, and `flock`, run
+  `bash scripts/update-codex.sh --build`. This is the default mode of
+  [update-codex.sh](scripts/update-codex.sh). It uses `dev.Dockerfile` and the existing caches to
+  build for the native Linux GNU target. Look in `codex-rs/target/dev-build` for the package
+  directory, revision-labelled `.tar.gz` archive, and adjacent `.tar.gz.sha256` checksum.
+- To update an existing daemon, copy `update-codex.sh`, the trusted archive, and its checksum to
+  the Linux server. Keep the archive and checksum together under their original names. With
+  Bash and Python 3 available, run `bash update-codex.sh --install "$archive"` as the daemon's
+  user with its `CODEX_HOME`, where `archive` is the path to the copied `.tar.gz`. The script
+  verifies the checksum and package target, pins the package, and restarts a running daemon.
+- On Linux with Python 3 and `flock`, run `bash scripts/clean-codex-builds.sh` to preview cleanup.
+  By default, [clean-codex-builds.sh](scripts/clean-codex-builds.sh) keeps the two most recent
+  revisions by artifact modification time. Use `--keep COUNT` to change retention. Review the
+  preview and stop other build tools before repeating the command with `--apply`. Cleanup removes
+  only recognized package directories, archives, and checksums under `codex-rs/target/dev-build`
+  and preserves Cargo caches, compiled targets, and daemon installations.
+
 ## Delivering fork changes
 
 Preserve existing work. When a commit and push are explicitly requested for this
