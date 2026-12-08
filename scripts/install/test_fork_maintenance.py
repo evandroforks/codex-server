@@ -234,7 +234,8 @@ class ForkMaintenanceTest(unittest.TestCase):
                 self.assertEqual(self.run_script(name, "--help").returncode, 0)
                 self.assertNotEqual(self.run_script(name, "--unknown").returncode, 0)
         for args in (("--keep", "0"), ("--keep", "-1"), ("--keep", "bad"),
-                     ("--keep",), ("--apply", "unexpected")):
+                     ("--keep",), ("--apply", "unexpected"),
+                     ("--debug", "unexpected"), ("-d", "unexpected")):
             self.assertNotEqual(self.run_script("clean-codex-builds.sh", *args).returncode, 0)
         for args in (("--install",), ("--build", "unexpected"), ("--build", "--install", "file")):
             self.assertNotEqual(self.run_script("update-codex.sh", *args).returncode, 0)
@@ -310,9 +311,11 @@ class ForkMaintenanceTest(unittest.TestCase):
 
     def test_cleanup_without_build_directory_is_a_read_only_noop(self):
         before = self.snapshot()
-        result = self.run_script("clean-codex-builds.sh")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.snapshot(), before)
+        for args in ((), ("--debug",), ("--debug", "--apply")):
+            with self.subTest(args=args):
+                result = self.run_script("clean-codex-builds.sh", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.snapshot(), before)
 
     def test_cleanup_preview_and_apply_preserve_two_revisions_and_caches(self):
         old = self.make_revision("a", 10)
@@ -345,6 +348,96 @@ class ForkMaintenanceTest(unittest.TestCase):
             self.assertEqual(after[name], state, name)
         for path in retained:
             self.assertTrue(path.exists(), path)
+
+    def test_debug_cleanup_preview_and_apply_preserve_release_and_latest_package(self):
+        old = self.make_revision("a", 10)
+        retained = self.make_revision("b", 20)
+        debug = self.build / "debug"
+        (debug / "incremental").mkdir(parents=True)
+        (debug / "incremental/cached").write_text("incremental cache")
+        for directory in ("release", "x86_64-unknown-linux-gnu/release", "tmp"):
+            path = self.build / directory
+            path.mkdir(parents=True)
+            (path / "cached").write_text("release cache")
+        cargo = self.build.parent / "dev-cargo"
+        cargo.mkdir()
+        (cargo / "cached").write_text("registry cache")
+        (self.build / "keep-me.txt").write_text("user file")
+        before = self.snapshot()
+
+        preview = self.run_script("clean-codex-builds.sh", "--debug", "--keep", "1")
+
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn(f"Would remove: {debug}", preview.stdout)
+        self.assertIn("Previewed 4 artifact(s)", preview.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+        result = self.run_script("clean-codex-builds.sh", "--debug", "--apply", "--keep", "1")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Removed 4 artifact(s)", result.stdout)
+        for path in (*old, debug):
+            self.assertFalse(path.exists(), path)
+        after = self.snapshot()
+        removed = {str(path.relative_to(self.root)) for path in (*old, debug)}
+        for name, state in before.items():
+            if any(name == prefix or name.startswith(prefix + "/") for prefix in removed):
+                continue
+            if name == "codex-rs/target/dev-build":
+                continue
+            self.assertEqual(after[name], state, name)
+        for path in retained:
+            self.assertTrue(path.exists(), path)
+
+    def test_debug_cleanup_without_debug_directory_is_a_read_only_noop(self):
+        self.make_revision("a", 10)
+        before = self.snapshot()
+
+        result = self.run_script("clean-codex-builds.sh", "--debug", "--apply")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Removed 0 artifact(s)", result.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_invalid_debug_path_is_rejected_before_any_deletion(self):
+        self.make_revision("a", 10)
+        self.make_revision("b", 20)
+        external = self.base / "external"
+        external.mkdir()
+        (external / "keep").write_text("outside")
+        debug = self.build / "debug"
+        for kind in ("file", "symlink", "dangling-symlink"):
+            with self.subTest(kind=kind):
+                if kind == "file":
+                    debug.write_text("user file")
+                else:
+                    destination = external if kind == "symlink" else external / "missing"
+                    debug.symlink_to(destination, target_is_directory=True)
+                before = self.snapshot()
+                try:
+                    for options in (("--debug", "--apply"), ("--debug",)):
+                        result = self.run_script("clean-codex-builds.sh", *options, "--keep", "1")
+                        self.assertEqual(self.snapshot(), before)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"debug directory: {debug}", result.stderr)
+                        self.assertEqual((external / "keep").read_text(), "outside")
+                finally:
+                    debug.unlink(missing_ok=True)
+
+    def test_debug_cleanup_does_not_follow_interior_symlinks(self):
+        self.make_revision("a", 10)
+        debug = self.build / "debug"
+        debug.mkdir()
+        external = self.base / "external"
+        external.mkdir()
+        (external / "keep").write_text("outside")
+        (debug / "link").symlink_to(external, target_is_directory=True)
+
+        result = self.run_script("clean-codex-builds.sh", "-d", "-a")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(debug.exists())
+        self.assertEqual((external / "keep").read_text(), "outside")
 
     def test_retention_ties_are_deterministic_and_keep_is_configurable(self):
         first = self.make_revision("a", 10)
@@ -404,11 +497,14 @@ class ForkMaintenanceTest(unittest.TestCase):
         self.prepare_build()
         self.make_revision("a", 10)
         self.make_revision("b", 20)
+        (self.build / "debug").mkdir()
+        (self.build / "debug/cached").write_text("debug cache")
         descriptor = os.open(self.build.parent, os.O_RDONLY)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             before = self.snapshot()
             for name, args in (("clean-codex-builds.sh", ("--apply", "--keep", "1")),
+                               ("clean-codex-builds.sh", ("--debug", "--apply", "--keep", "1")),
                                ("update-codex.sh", ("--build",))):
                 result = self.run_script(name, *args)
                 self.assertNotEqual(result.returncode, 0)
@@ -438,6 +534,7 @@ class ForkMaintenanceTest(unittest.TestCase):
             self.assertIn(f"type=bind,src={self.build},dst=/opt/target", call)
             self.assertIn("CARGO_PROFILE_DEV_DEBUG=0", call)
             self.assertIn("CARGO_PROFILE_TEST_DEBUG=0", call)
+            self.assertIn("CARGO_INCREMENTAL=0", call)
         archive = self.build / f"codex-1.2.3-fork.r{revision}-x86_64-unknown-linux-gnu.tar.gz"
         self.assertTrue((self.build / f"package-{revision}/bin/codex").is_file())
         self.assertEqual(Path(str(archive) + ".sha256").read_text(),
@@ -472,6 +569,7 @@ class ForkMaintenanceTest(unittest.TestCase):
                                        "--mount", f"type=bind,src={self.build.parent / 'dev-cargo'},dst=/opt/cargo",
                                        "--mount", f"type=bind,src={self.build},dst=/opt/target",
                                        "-e", "CARGO_PROFILE_DEV_DEBUG=0", "-e", "CARGO_PROFILE_TEST_DEBUG=0",
+                                       "-e", "CARGO_INCREMENTAL=0",
                                        "--entrypoint", tool, "codex-server-dev:local", *args])
 
     def test_validation_rejects_symlinked_cache_before_calling_docker(self):

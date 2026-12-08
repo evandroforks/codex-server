@@ -26,5 +26,6 @@ function prepare_dev_docker() {
         --mount "type=bind,src=${target_dir},dst=/workspace/codex-rs/target"
         --mount "type=bind,src=${target_dir}/dev-cargo,dst=/opt/cargo"
         --mount "type=bind,src=${target_dir}/dev-build,dst=/opt/target"
-        -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0)
+        -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0
+        -e CARGO_INCREMENTAL=0)
 }
