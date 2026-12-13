@@ -560,15 +560,13 @@ async fn stop_replay(stop: Option<watch::Sender<()>>) {
 
 #[derive(Default)]
 struct ThreadSubscription {
-    // Explicit opens own themselves. A progress subscription inherits only the
-    // ancestor subscriptions this connection held at creation.
-    owners: Vec<ThreadId>,
+    retains_runtime: bool,
     replay: Option<watch::Sender<()>>,
 }
 
-pub(crate) enum SubscriptionRetention<'a> {
+pub(crate) enum SubscriptionRetention {
     Retain,
-    InheritFromAncestors(&'a [ThreadId]),
+    Observe,
 }
 
 /// Record transitions at the source so a slow listener still sees the full grace period.
@@ -603,11 +601,7 @@ impl ThreadEntry {
     fn update_subscription_state(&self) {
         let next = if self.subscriptions.is_empty() {
             SubscriptionState::Unsubscribed
-        } else if self
-            .subscriptions
-            .values()
-            .any(|sub| !sub.owners.is_empty())
-        {
+        } else if self.subscriptions.values().any(|sub| sub.retains_runtime) {
             SubscriptionState::Owned
         } else {
             SubscriptionState::Observed
@@ -630,27 +624,8 @@ struct ThreadStateManagerInner {
 }
 
 impl ThreadStateManagerInner {
-    fn release_inherited_subscriptions(&mut self, owner: ThreadId, connection: ConnectionId) {
-        if let Some(ids) = self.thread_ids_by_connection.get(&connection) {
-            for id in ids {
-                if let Some(entry) = self.threads.get_mut(id)
-                    && let Some(subscription) = entry.subscriptions.get_mut(&connection)
-                    && subscription.owners.contains(&owner)
-                {
-                    subscription.owners.retain(|id| *id != owner);
-                    entry.update_subscription_state();
-                }
-            }
-        }
-    }
-
     fn remove_thread(&mut self, thread_id: ThreadId) -> Option<ThreadEntry> {
         let entry = self.threads.remove(&thread_id)?;
-        for (&connection, subscription) in &entry.subscriptions {
-            if subscription.owners.contains(&thread_id) {
-                self.release_inherited_subscriptions(thread_id, connection);
-            }
-        }
         self.thread_ids_by_connection.retain(|_, thread_ids| {
             thread_ids.remove(&thread_id);
             !thread_ids.is_empty()
@@ -965,12 +940,6 @@ impl ThreadStateManager {
                 entry.update_subscription_state();
                 subscription
             });
-            if removed
-                .as_ref()
-                .is_some_and(|sub| sub.owners.contains(&thread_id))
-            {
-                state.release_inherited_subscriptions(thread_id, connection_id);
-            }
             removed.and_then(|subscription| subscription.replay)
         };
         stop_replay(stop).await;
@@ -993,7 +962,7 @@ impl ThreadStateManager {
         thread_id: ThreadId,
         candidate: &ListenerStateCandidate,
         connection_ids: &[ConnectionId],
-        retention: SubscriptionRetention<'_>,
+        retention: SubscriptionRetention,
         install: impl FnOnce(bool) -> Result<T, E>,
     ) -> Result<Option<(T, watch::Receiver<(SubscriptionState, Instant)>, bool)>, E> {
         let mut state = self.state.lock().await;
@@ -1002,28 +971,10 @@ impl ThreadStateManager {
             threads,
             thread_ids_by_connection,
         } = &mut *state;
-        // A parent listener can attach after its children. Resolve all explicitly
-        // opened ancestors directly, under the same lock as subscription changes.
         let subscriptions: Vec<_> = connection_ids
             .iter()
             .copied()
             .filter(|id| live_connections.contains_key(id))
-            .map(|id| {
-                let owners = match retention {
-                    SubscriptionRetention::Retain => vec![thread_id],
-                    SubscriptionRetention::InheritFromAncestors(ancestors) => ancestors
-                        .iter()
-                        .copied()
-                        .filter(|ancestor| {
-                            threads
-                                .get(ancestor)
-                                .and_then(|entry| entry.subscriptions.get(&id))
-                                .is_some_and(|sub| sub.owners.contains(ancestor))
-                        })
-                        .collect(),
-                };
-                (id, owners)
-            })
             .collect();
         let slot = threads.entry(thread_id);
         match (&slot, candidate) {
@@ -1034,16 +985,14 @@ impl ThreadStateManager {
         let attached = !subscriptions.is_empty();
         let installed = install(attached)?;
         let entry = slot.or_insert_with(|| ThreadEntry::new(Arc::clone(candidate.state())));
-        for (connection_id, owners) in subscriptions {
+        for connection_id in subscriptions {
             thread_ids_by_connection
                 .entry(connection_id)
                 .or_default()
                 .insert(thread_id);
             // A late creation callback must never downgrade an explicit resume.
             let subscription = entry.subscriptions.entry(connection_id).or_default();
-            if !subscription.owners.contains(&thread_id) {
-                subscription.owners = owners;
-            }
+            subscription.retains_runtime |= matches!(retention, SubscriptionRetention::Retain);
         }
         entry.update_subscription_state();
         Ok(Some((installed, entry.subscribers.subscribe(), attached)))
@@ -1068,7 +1017,7 @@ impl ThreadStateManager {
             .subscriptions
             .entry(connection_id)
             .or_default()
-            .owners = vec![thread_id];
+            .retains_runtime = true;
         thread_entry.update_subscription_state();
         true
     }

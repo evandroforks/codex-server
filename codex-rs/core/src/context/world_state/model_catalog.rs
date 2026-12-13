@@ -1,4 +1,4 @@
-//! Tracks spawn model choices across requests. Inline context compares the bounded
+//! Tracks spawn model choices across requests. Inline context compares the rendered
 //! listing. On-demand lookup compares the full listing and only announces changes.
 
 use super::PreviousSectionState;
@@ -6,7 +6,6 @@ use super::SectionTransition;
 use super::WorldStateHash;
 use super::WorldStateSection;
 use super::WorldStateUpdate;
-use crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES;
 use crate::agent::child_config::model_supports_multi_agent_backend;
 use crate::context::ContextualUserFragment;
 use crate::context::environment_context::push_xml_escaped_text;
@@ -18,10 +17,8 @@ use codex_protocol::models::input_text;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::protocol::MultiAgentVersion;
 
-// Includes XML escaping and markers; at most 1,000 tokens even with byte fallback.
-const MAX_RENDERED_BYTES: usize = 1_000;
+// Bound descriptive prose without dropping model identifiers or capabilities.
 const MAX_DESCRIPTION_CHARS: usize = 250;
-const OMITTED_NOTICE: &str = "Additional model choices omitted.\n";
 
 /// The current model choices, or an empty catalog to invalidate a retained listing.
 #[derive(Clone, Default)]
@@ -37,15 +34,12 @@ impl ModelCatalogState {
             .iter()
             .filter(|model| model.show_in_picker)
             .filter(|model| model_supports_multi_agent_backend(model, multi_agent_version))
-            .take(MAX_SPAWN_AGENT_MODEL_OVERRIDES)
             .collect::<Vec<_>>();
-        // Stabilize the selected choices independently of their picker ordering.
+        // Stabilize the choices independently of their picker ordering.
         models.sort_by(|left, right| left.model.cmp(&right.model));
         if models.is_empty() {
             catalog.push_str("No picker-visible model overrides are currently loaded.\n");
         }
-        let (open, close) = Self::type_markers();
-        let body_budget = MAX_RENDERED_BYTES - open.len() - close.len() - 2;
         for model in models {
             let mut line = format!("- `{}`: ", model.model);
             line.extend(model.description.chars().take(MAX_DESCRIPTION_CHARS));
@@ -77,12 +71,6 @@ impl ModelCatalogState {
             }
             let mut escaped = String::new();
             push_xml_escaped_text(&mut escaped, &line);
-            if catalog.len() + escaped.len() + 1 + OMITTED_NOTICE.len() > body_budget {
-                // Keep identifiers and capability lists intact instead of advertising
-                // a truncated model ID, reasoning effort, or service tier.
-                catalog.push_str(OMITTED_NOTICE);
-                break;
-            }
             catalog.push_str(&escaped);
             catalog.push('\n');
         }
@@ -213,5 +201,91 @@ impl ContextualUserFragment for ModelCatalogChange {
         input_text(
             "The subagent model catalog changed. Earlier listings are stale. Call list_agent_models for current choices before selecting an override.",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    fn models() -> Vec<ModelPreset> {
+        (0..20)
+            .map(|index| {
+                let mut model = crate::test_support::all_model_presets()[0].clone();
+                model.model = format!("catalog-model-{index}");
+                model.description = "<&長い説明>".repeat(500);
+                model.show_in_picker = true;
+                model.multi_agent_version = None;
+                model
+            })
+            .collect()
+    }
+
+    #[test]
+    fn model_catalog_keeps_all_identifiers_with_long_descriptions() {
+        let models = models();
+        let state = ModelCatalogState::new(&models, MultiAgentVersion::V2);
+        assert!(state.catalog.len() > 1_000);
+        for model in &models {
+            assert!(state.catalog.contains(&format!("- `{}`:", model.model)));
+            let mut description = String::new();
+            push_xml_escaped_text(
+                &mut description,
+                &model
+                    .description
+                    .chars()
+                    .take(MAX_DESCRIPTION_CHARS)
+                    .collect::<String>(),
+            );
+            assert!(state.catalog.contains(&format!("{description}…")));
+        }
+        assert_eq!(state.catalog.lines().count(), models.len());
+    }
+
+    #[test]
+    fn model_catalog_preserves_backend_and_visibility_filters() {
+        let mut models = models();
+        models[0].show_in_picker = false;
+        models[1].multi_agent_version = Some(MultiAgentVersion::Disabled);
+        models[2].multi_agent_version = Some(MultiAgentVersion::V1);
+        for version in [MultiAgentVersion::V1, MultiAgentVersion::V2] {
+            let state = ModelCatalogState::new(&models, version);
+            assert!(!state.catalog.contains("`catalog-model-0`"));
+            assert_eq!(
+                state.catalog.contains("`catalog-model-1`"),
+                version == MultiAgentVersion::V1,
+            );
+            for model in &models[2..] {
+                assert!(state.catalog.contains(&format!("`{}`", model.model)));
+            }
+        }
+    }
+
+    #[test]
+    fn model_catalog_detects_late_model_changes_and_ignores_picker_order() {
+        let mut models = models();
+        let original = ModelCatalogState::new(&models, MultiAgentVersion::V2);
+        let snapshot = WorldStateHash::from_fragment(&original);
+        models.reverse();
+        let reordered = ModelCatalogState::new(&models, MultiAgentVersion::V2);
+        assert!(
+            reordered
+                .render_diff(PreviousSectionState::Known(&snapshot))
+                .1
+                .is_empty()
+        );
+        let previous_slug =
+            std::mem::replace(&mut models[0].model, "replacement-model".to_string());
+        let refreshed = ModelCatalogState::new(&models, MultiAgentVersion::V2);
+        assert_eq!(
+            refreshed
+                .render_diff(PreviousSectionState::Known(&snapshot))
+                .1
+                .len(),
+            1,
+        );
+        assert!(refreshed.catalog.contains("`replacement-model`"));
+        assert!(!refreshed.catalog.contains(&format!("`{previous_slug}`")));
     }
 }

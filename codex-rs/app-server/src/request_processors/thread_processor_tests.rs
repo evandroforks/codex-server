@@ -1639,7 +1639,7 @@ mod thread_processor_behavior_tests {
     }
 
     #[tokio::test]
-    async fn nested_child_inherits_each_open_ancestor_and_preserves_explicit_resume() -> Result<()>
+    async fn child_observation_does_not_retain_runtime_and_preserves_explicit_resume() -> Result<()>
     {
         use crate::thread_state::SubscriptionRetention;
         use crate::thread_state::SubscriptionState;
@@ -1650,31 +1650,27 @@ mod thread_processor_behavior_tests {
         manager
             .connection_initialized(client, ConnectionCapabilities::default())
             .await;
-        let ancestors = [parent, root];
-        for id in ancestors {
+        for id in [parent, root] {
             assert!(manager.try_add_connection_to_thread(id, client).await);
         }
         let attach = async || {
             let state = manager.created_listener_state(child).await;
-            let inherit = SubscriptionRetention::InheritFromAncestors(&ancestors);
             manager
-                .subscribe_and_install_listener(child, &state, &[client], inherit, |_| {
-                    anyhow::Ok(())
-                })
+                .subscribe_and_install_listener(
+                    child,
+                    &state,
+                    &[client],
+                    SubscriptionRetention::Observe,
+                    |_| anyhow::Ok(()),
+                )
                 .await
         };
         let (_, retained, _) = attach().await?.expect("install child");
-        manager
-            .unsubscribe_connection_from_thread(parent, client)
-            .await;
-        assert_eq!(retained.borrow().0, SubscriptionState::Owned);
+        assert_eq!(retained.borrow().0, SubscriptionState::Observed);
 
         // A late creation callback must preserve the explicit child subscription.
         assert!(manager.try_add_connection_to_thread(child, client).await);
         attach().await?.expect("late creation");
-        manager
-            .unsubscribe_connection_from_thread(root, client)
-            .await;
         assert_eq!(retained.borrow().0, SubscriptionState::Owned);
         manager
             .unsubscribe_connection_from_thread(child, client)

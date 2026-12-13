@@ -27,6 +27,7 @@ use codex_http_client::HttpClient;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpResponse;
 use codex_protocol::config_types::TrustLevel;
+use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::sse;
@@ -565,19 +566,33 @@ async fn idle_child_unloads_while_observer_and_message_board_stay_connected(
     release_parent: bool,
     pause_child: bool,
 ) -> Result<()> {
-    let done = app_test_support::create_final_assistant_message_sse_response("Ready.")?;
-    let server = create_mock_responses_server_sequence_unchecked(vec![
-        sse(vec![
-            ev_function_call_with_namespace(
-                "spawn-worker",
-                "collaboration",
-                "spawn_agent",
-                r#"{"task_name":"worker","message":"Say ready.","fork_turns":"none"}"#,
-            ),
-            ev_completed("spawn"),
-        ]),
-        done.clone(),
-        done,
+    let done = sse(vec![
+        ev_assistant_message("ready", "Ready."),
+        ev_completed("ready"),
+    ]);
+    let (release_first, first_gate) = tokio::sync::oneshot::channel();
+    let (release_second, second_gate) = tokio::sync::oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_function_call_with_namespace(
+                    "spawn-worker",
+                    "collaboration",
+                    "spawn_agent",
+                    r#"{"task_name":"worker","message":"Say ready.","fork_turns":"none"}"#,
+                ),
+                ev_completed("spawn"),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: Some(first_gate),
+            body: done.clone(),
+        }],
+        vec![StreamingSseChunk {
+            gate: Some(second_gate),
+            body: done,
+        }],
     ])
     .await;
     let codex_home = TempDir::new()?;
@@ -586,7 +601,7 @@ async fn idle_child_unloads_while_observer_and_message_board_stay_connected(
         .tools_enabled
         .store(/*val*/ true, std::sync::atomic::Ordering::Relaxed);
     let (started, finish) = calls.read_gate.get_or_init(Default::default);
-    MockResponsesConfig::new(&server.uri())
+    MockResponsesConfig::new(server.uri())
         .with_extra_config(&format!(
             "[mcp_servers.fixture]\nurl = \"{url}/api/codex/ps/mcp\""
         ))
@@ -623,22 +638,20 @@ async fn idle_child_unloads_while_observer_and_message_board_stay_connected(
         Some(json!({"threadId": parent, "input": [{"type": "text", "text": "Spawn a worker."}]})),
     )
     .await?;
-    let mut child = None;
-    for _ in 0..2 {
-        let completed = read_notification_for_method(&mut owner, "turn/completed").await?;
-        let params = completed.params.context("turn completion")?;
-        assert_eq!(params["turn"]["status"], "completed");
-        if params["threadId"] != parent {
-            child = Some(params["threadId"].as_str().context("child ID")?.to_owned());
-        }
-    }
-    let child = child.context("child turn must complete")?;
-    let completed = read_notification_for_method(&mut observer, "turn/completed").await?;
-    let params = completed
-        .params
-        .context("observer received child completion")?;
-    assert_eq!(params["threadId"], child);
-    assert_eq!(params["turn"]["status"], "completed");
+    // Install the hold before either turn can finish. The child can otherwise
+    // unload immediately, even while the parent is still subscribed.
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        server.wait_for_request_count(/*count*/ 3),
+    )
+    .await?;
+    let loaded = request_loaded_threads(&mut board, /*id*/ 2).await?.data;
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded.contains(&parent));
+    let child = loaded
+        .into_iter()
+        .find(|thread_id| thread_id != &parent)
+        .context("child must be loaded while its turn is running")?;
     if pause_child {
         send_request(
             &mut observer,
@@ -662,6 +675,26 @@ async fn idle_child_unloads_while_observer_and_message_board_stay_connected(
         )
         .await?;
     }
+    release_first.send(()).expect("first turn is waiting");
+    release_second.send(()).expect("second turn is waiting");
+    let mut completed_threads = Vec::new();
+    for _ in 0..2 {
+        let completed = read_notification_for_method(&mut owner, "turn/completed").await?;
+        let params = completed.params.context("turn completion")?;
+        assert_eq!(params["turn"]["status"], "completed");
+        completed_threads.push(params["threadId"].as_str().context("thread ID")?.to_owned());
+    }
+    completed_threads.sort();
+    let mut expected_threads = vec![parent.clone(), child.clone()];
+    expected_threads.sort();
+    assert_eq!(completed_threads, expected_threads);
+    let completed = read_notification_for_method(&mut observer, "turn/completed").await?;
+    let params = completed
+        .params
+        .context("observer received child completion")?;
+    assert_eq!(params["threadId"], child);
+    assert_eq!(params["turn"]["status"], "completed");
+
     let release = if release_parent { &parent } else { &child };
     send_request(
         &mut owner,
@@ -675,7 +708,7 @@ async fn idle_child_unloads_while_observer_and_message_board_stay_connected(
     if release_parent {
         let closed = read_notification_for_method(&mut observer, "thread/closed").await?;
         assert_eq!(closed.params, Some(json!({"threadId": parent})));
-        assert_loaded_threads(&mut board, /*id*/ 2, &[child.as_str()]).await?;
+        assert_loaded_threads(&mut board, /*id*/ 3, &[child.as_str()]).await?;
     }
     let closed = if pause_child {
         // Nothing else is holding the runtime. The pause must outlive an idle retry.
@@ -725,9 +758,10 @@ async fn idle_child_unloads_while_observer_and_message_board_stay_connected(
     };
     wait_for_loaded_threads(&mut observer, /*first_id*/ 4, &expected).await?;
     // Query over the original board socket to rule out a disconnect causing the unload.
-    assert_loaded_threads(&mut board, /*id*/ 3, &expected).await?;
+    assert_loaded_threads(&mut board, /*id*/ 4, &expected).await?;
     mcp_server.abort();
     process.kill().await?;
+    server.shutdown().await;
     Ok(())
 }
 

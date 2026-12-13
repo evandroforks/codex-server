@@ -161,6 +161,13 @@ async fn ultra_reasoning_uses_highest_non_ultra_and_proactive_mode() -> Result<(
         (0, 1)
     );
 
+    let proactive = texts
+        .iter()
+        .find(|text| text.contains(PROACTIVE_TEXT))
+        .expect("bundled proactive developer message");
+    assert!(proactive.contains("except for side-conversation instructions."));
+    assert!(proactive.contains("Within those limits, if at any point you can parallelize work"));
+
     Ok(())
 }
 

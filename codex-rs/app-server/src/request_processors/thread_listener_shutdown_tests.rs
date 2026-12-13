@@ -95,7 +95,7 @@ pub(super) async fn test_processor(
 #[tokio::test(start_paused = true)]
 async fn subscription_grace_restarts_when_the_last_observer_leaves() -> Result<()> {
     let manager = ThreadStateManager::new();
-    let (parent, child) = (ThreadId::new(), ThreadId::new());
+    let child = ThreadId::new();
     let owner = ConnectionId(1);
     let observer = ConnectionId(2);
     for id in [owner, observer] {
@@ -103,14 +103,14 @@ async fn subscription_grace_restarts_when_the_last_observer_leaves() -> Result<(
             .connection_initialized(id, ConnectionCapabilities::default())
             .await;
     }
-    assert!(manager.try_add_connection_to_thread(parent, owner).await);
+    assert!(manager.try_add_connection_to_thread(child, owner).await);
     let state = manager.created_listener_state(child).await;
     let (_, subscribers, _) = manager
         .subscribe_and_install_listener(
             child,
             &state,
             &[owner, observer],
-            SubscriptionRetention::InheritFromAncestors(&[parent]),
+            SubscriptionRetention::Observe,
             |_| anyhow::Ok(()),
         )
         .await?

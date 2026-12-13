@@ -378,29 +378,10 @@ async fn start_listener(
                 raw_events_enabled,
             } => (true, *connection_ids, *raw_events_enabled),
         };
-        // Child creation notifications run concurrently. Core already knows the ancestry
-        // even when a nested parent's listener has not been installed yet.
-        let mut ancestors = Vec::new();
-        let retention = if created
-            && is_v2_child
-            && !config_snapshot.ephemeral
-            && let Some(parent) = config_snapshot.parent_thread_id
-        {
-            ancestors.push(parent);
-            // The agent registry retains paths even after a parent loses its resident slot.
-            if let Some(path) = conversation.session_source().get_agent_path()
-                && let Some((mut ancestor, _)) = path.rsplit_once('/')
-            {
-                while let Some((next, _)) = ancestor.rsplit_once('/')
-                    && !next.is_empty()
-                {
-                    if let Ok(id) = conversation.resolve_agent_reference(next).await {
-                        ancestors.push(id);
-                    }
-                    ancestor = next;
-                }
-            }
-            SubscriptionRetention::InheritFromAncestors(&ancestors)
+        // Automatic progress subscriptions do not pin persisted child runtimes.
+        // Ephemeral children cannot recover their context after idle eviction.
+        let retention = if created && is_v2_child && !config_snapshot.ephemeral {
+            SubscriptionRetention::Observe
         } else {
             SubscriptionRetention::Retain
         };

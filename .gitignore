@@ -31,6 +31,7 @@ result
 
 # cli tools
 CLAUDE.md
+!/CLAUDE.md
 .claude/
 AGENTS.override.md
 
