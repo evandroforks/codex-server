@@ -71,16 +71,10 @@ async fn api_key_discovery_flag_controls_fetches_and_cached_catalogs() {
         models
     );
     assert_eq!(endpoint.fetch_count(), 1);
-    let mut selected = models[0].clone();
-    selected
-        .model_messages
-        .as_mut()
-        .unwrap()
-        .instructions_template = Some(model_info::BASE_INSTRUCTIONS.to_string());
     assert_eq!(
         manager.get_model_info("dynamic", &config).await,
         CatalogModel {
-            model: selected.into(),
+            model: models[0].clone().into(),
             origin: ModelOrigin::Provider
         }
     );

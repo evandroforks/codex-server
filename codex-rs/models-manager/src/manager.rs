@@ -694,12 +694,7 @@ impl ModelsManager for OpenAiModelsManager {
                     model: model.into(),
                 })
             };
-            construct_model_info(
-                model,
-                remote,
-                config,
-                matches!(self.catalog_source, CatalogSource::Default),
-            )
+            construct_model_info(model, remote, config)
         })
     }
 
@@ -1238,14 +1233,13 @@ pub(crate) fn construct_model_info_from_candidates(
         model: model.into(),
         origin,
     });
-    construct_model_info(model, remote, config, origin != ModelOrigin::ExplicitConfig)
+    construct_model_info(model, remote, config)
 }
 
 fn construct_model_info(
     model: &str,
     remote: Option<CatalogModel>,
     config: &ModelsManagerConfig,
-    use_default_base: bool,
 ) -> CatalogModel {
     let mut resolved = remote.unwrap_or_else(|| CatalogModel {
         model: model_info::model_info_from_slug(model).into(),
@@ -1253,12 +1247,6 @@ fn construct_model_info(
     });
     let mut metadata = Arc::unwrap_or_clone(resolved.model);
     metadata.slug = model.to_owned();
-    if use_default_base {
-        metadata
-            .model_messages
-            .get_or_insert_default()
-            .instructions_template = Some(model_info::BASE_INSTRUCTIONS.to_string());
-    }
     resolved.model = model_info::with_config_overrides(metadata, config).into();
     resolved
 }
